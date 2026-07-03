@@ -35,15 +35,42 @@ Ran both models through the same 15-prompt test set (factual questions, reasonin
 ### 5. Found and fixed a real concurrency bug
 Under load testing with 10 simultaneous users, the first version of the API failed **72% of requests**. The cause: the serving code was calling vLLM in a way that isn't safe for multiple requests at once. Switching to vLLM's async engine (the same approach vLLM's own server uses) fixed it completely — a repeat load test at the same traffic level had a 0% failure rate, with response times holding steady around 1.6-1.9 seconds even at full load.
 
+### 6. Multi-LoRA adapter serving
+Trained three small LoRA adapters (rank 8, targeting attention Q/V projections, ~300 examples each) on the FP16 base model: SQL generation, dialogue summarization, and Python code completion. All three were then served simultaneously from a single AWQ model instance using vLLM's multi-LoRA support.
+
+**Adapter effects varied by task** — a more honest and useful finding than claiming uniform improvement:
+- **SQL**: correctness was already strong in the base model; the adapter mainly changed output formatting (plain SQL instead of markdown-wrapped)
+- **Summarization**: shifted phrasing style to match the training data's more direct tone
+- **Code**: the clearest functional improvement — the base model often started verbose, markdown-wrapped explanations and ran out of token budget before finishing; the adapter produced complete, correct, runnable code within the same budget
+
+**Two real bugs were found and fixed while wiring up the router:**
+1. Routing to the correct adapter isn't enough on its own — the adapter also needs the prompt formatted the way it was trained. A router that only picked the right adapter but passed raw user text produced poor output (a hallucinated dialogue for summarization, an unfinished non-answer for code). Fixed by having the router apply each adapter's trained prompt template automatically.
+2. The summarization adapter fell into a repetition loop under greedy decoding on short inputs, a known failure mode worsened by the small (300-example) training set. Fixed with `repetition_penalty=1.2`.
+
+**Multi-LoRA overhead**, measured with output length held constant across configs to keep the comparison fair:
+
+| Concurrency | No adapter (tok/s) | With adapter (tok/s) | Overhead |
+|---|---|---|---|
+| 1 | 36.35 | 32.23 | ~11% |
+| 2 | 75.83 | 68.55 | ~10% |
+| 4 | 149.22 | 131.29 | ~12% |
+| 8 | 275.31 | 236.64 | ~14% |
+
+GPU memory stayed essentially flat across all runs (~5.2GB), confirming the overhead is a compute cost from the extra LoRA matrix multiplications, not a memory cost — consistent with vLLM keeping LoRA computation in a separate path from the quantized base weights.
+
 ## Project Structure
 - `benchmark_fp16.py` / `benchmark_awq.py` — throughput and latency benchmarks across concurrency levels
 - `benchmark_naive_hf.py` — baseline comparison without vLLM
 - `generate_eval_outputs.py` / `compare_eval.py` — quality comparison between FP16 and AWQ
-- `serve_api.py` — FastAPI serving endpoint (`/generate`, `/stats`, `/health`)
+- `train_lora.py` — trains a LoRA adapter for a given task (sql / summarize / code)
+- `test_adapter.py` / `test_multi_lora.py` — sanity checks comparing base vs adapter output
+- `benchmark_multi_lora.py` — throughput overhead of serving with vs without an adapter attached
+- `serve_api.py` — single-model FastAPI serving endpoint
+- `serve_api_multi_lora.py` — FastAPI endpoint with adapter routing and prompt templating (`/generate`, `/stats`, `/health`)
 - `locustfile.py` — load testing setup
 
 ## Stack
-vLLM, AWQ (Marlin kernel), FastAPI, Locust, PyTorch
+vLLM, AWQ (Marlin kernel), LoRA / PEFT, FastAPI, Locust, PyTorch
 
 ## What's Next
-Multi-LoRA adapter serving on top of the AWQ base model, with routing across multiple task-specific adapters.
+Extending observability (per-adapter request tracking, dashboards) and exploring whether a learned router outperforms the current keyword-based one.
