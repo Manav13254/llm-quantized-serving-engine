@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 results_*.csv
 eval_outputs_*.json
+__pycache__/
+*.pyc
+*.log
+.env
