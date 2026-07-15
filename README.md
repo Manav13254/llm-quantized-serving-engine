@@ -24,18 +24,32 @@ Switching to an AWQ-quantized version of the same model:
 | 4 | 20.51 | 205.46 | ~10x |
 | 8 | untested (FP16 already maxed out) | 393.84 | — |
 
-Long prompts under concurrent load showed the biggest gap: time-to-first-token went from **12 seconds (FP16) to under 1 second (AWQ)** at concurrency=4.
+**Short prompt, TTFT and throughput by concurrency:**
 
-### 3. vLLM only helps once there's memory headroom
-A naive baseline (plain HuggingFace `generate()`, no vLLM) performed **about the same as vLLM FP16** on this hardware — both were bottlenecked by the same lack of spare memory. The real advantage of vLLM only showed up once quantization freed enough memory for its batching to actually work. In other words: **the serving framework and the memory budget depend on each other** — one without the other doesn't help much.
+| Concurrency | FP16 TTFT (s) | AWQ TTFT (s) | FP16 tok/s | AWQ tok/s |
+|---|---|---|---|---|
+| 1 | 0.336 | 0.085 | 5.34 | 49.46 |
+| 2 | 0.307 | 0.067 | 13.23 | 108.62 |
+| 4 | 0.445 | 0.062 | 20.51 | 205.46 |
+| 8 | — | 0.079 | — | 393.84 |
 
-### 4. No meaningful quality loss from quantization
+**Long prompt, TTFT and throughput by concurrency:**
+
+| Concurrency | FP16 TTFT (s) | AWQ TTFT (s) | FP16 tok/s | AWQ tok/s |
+|---|---|---|---|---|
+| 1 | 0.909 | 0.269 | 5.12 | 50.56 |
+| 2 | 2.223 | 0.468 | 12.0 | 96.59 |
+| 4 | 11.957 | 0.782 | 15.21 | 173.43 |
+| 8 | — | 1.592 | — | 277.62 |
+
+
+### 3. No meaningful quality loss from quantization
 Ran both models through the same 15-prompt test set (factual questions, reasoning, summarization, code, instructions). Both scored 11/12 on the auto-checkable questions, and manual review of open-ended answers showed no real difference in quality.
 
-### 5. Found and fixed a real concurrency bug
+### 4. Found and fixed a real concurrency bug
 Under load testing with 10 simultaneous users, the first version of the API failed **72% of requests**. The cause: the serving code was calling vLLM in a way that isn't safe for multiple requests at once. Switching to vLLM's async engine (the same approach vLLM's own server uses) fixed it completely — a repeat load test at the same traffic level had a 0% failure rate, with response times holding steady around 1.6-1.9 seconds even at full load.
 
-### 6. Multi-LoRA adapter serving
+### 5. Multi-LoRA adapter serving
 Trained three small LoRA adapters (rank 8, targeting attention Q/V projections, ~300 examples each) on the FP16 base model: SQL generation, dialogue summarization, and Python code completion. All three were then served simultaneously from a single AWQ model instance using vLLM's multi-LoRA support.
 
 **Adapter effects varied by task** — a more honest and useful finding than claiming uniform improvement:
@@ -58,18 +72,15 @@ Trained three small LoRA adapters (rank 8, targeting attention Q/V projections, 
 
 GPU memory stayed essentially flat across all runs (~5.2GB), confirming the overhead is a compute cost from the extra LoRA matrix multiplications, not a memory cost — consistent with vLLM keeping LoRA computation in a separate path from the quantized base weights.
 
-### 7. Observability: Prometheus + Grafana
+### 6. Observability: Prometheus + Grafana
 Added a `/metrics` endpoint to the FastAPI service exposing custom per-adapter metrics (request counts, latency, tokens generated) via `prometheus-client`. Because vLLM's `AsyncLLMEngine` registers its own internal metrics into the same process, the same endpoint also exposes vLLM's native engine-level stats (KV cache usage, time-to-first-token, queue depth) with no extra work.
 
 Set up a Prometheus + Grafana stack via Docker Compose to scrape and visualize this data, with a dashboard covering:
 - Request volume broken down by adapter
 - Average request latency over time
 - Token generation rate by adapter
-- GPU KV cache usage (vLLM-native)
 - Time-to-first-token (vLLM-native)
-
-One thing worth noting: the KV cache usage gauge is a point-in-time snapshot, not an average — since requests in this setup complete in under 2 seconds, the gauge often reads 0 between scrapes even under active use. This is expected behavior for a fast-completing workload on a small model, not a bug.
-
+  
 ![Grafana dashboard showing per-adapter request volume, latency, token throughput, and vLLM engine metrics](docs/dashboard-screenshot.png)
 
 ## Project Structure
