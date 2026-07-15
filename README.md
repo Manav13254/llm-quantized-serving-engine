@@ -58,6 +58,20 @@ Trained three small LoRA adapters (rank 8, targeting attention Q/V projections, 
 
 GPU memory stayed essentially flat across all runs (~5.2GB), confirming the overhead is a compute cost from the extra LoRA matrix multiplications, not a memory cost — consistent with vLLM keeping LoRA computation in a separate path from the quantized base weights.
 
+### 7. Observability: Prometheus + Grafana
+Added a `/metrics` endpoint to the FastAPI service exposing custom per-adapter metrics (request counts, latency, tokens generated) via `prometheus-client`. Because vLLM's `AsyncLLMEngine` registers its own internal metrics into the same process, the same endpoint also exposes vLLM's native engine-level stats (KV cache usage, time-to-first-token, queue depth) with no extra work.
+
+Set up a Prometheus + Grafana stack via Docker Compose to scrape and visualize this data, with a dashboard covering:
+- Request volume broken down by adapter
+- Average request latency over time
+- Token generation rate by adapter
+- GPU KV cache usage (vLLM-native)
+- Time-to-first-token (vLLM-native)
+
+One thing worth noting: the KV cache usage gauge is a point-in-time snapshot, not an average — since requests in this setup complete in under 2 seconds, the gauge often reads 0 between scrapes even under active use. This is expected behavior for a fast-completing workload on a small model, not a bug.
+
+![Grafana dashboard showing per-adapter request volume, latency, token throughput, and vLLM engine metrics](docs/dashboard-screenshot.png)
+
 ## Project Structure
 - `benchmark_fp16.py` / `benchmark_awq.py` — throughput and latency benchmarks across concurrency levels
 - `benchmark_naive_hf.py` — baseline comparison without vLLM
@@ -66,11 +80,9 @@ GPU memory stayed essentially flat across all runs (~5.2GB), confirming the over
 - `test_adapter.py` / `test_multi_lora.py` — sanity checks comparing base vs adapter output
 - `benchmark_multi_lora.py` — throughput overhead of serving with vs without an adapter attached
 - `serve_api.py` — single-model FastAPI serving endpoint
-- `serve_api_multi_lora.py` — FastAPI endpoint with adapter routing and prompt templating (`/generate`, `/stats`, `/health`)
+- `serve_api_multi_lora.py` — FastAPI endpoint with adapter routing, prompt templating, and Prometheus metrics (`/generate`, `/stats`, `/metrics`, `/health`)
 - `locustfile.py` — load testing setup
+- `docker-compose.yml` / `monitoring/prometheus.yml` — Prometheus + Grafana observability stack
 
 ## Stack
-vLLM, AWQ (Marlin kernel), LoRA / PEFT, FastAPI, Locust, PyTorch
-
-## What's Next
-Extending observability (per-adapter request tracking, dashboards) and exploring whether a learned router outperforms the current keyword-based one.
+vLLM, AWQ (Marlin kernel), LoRA / PEFT, FastAPI, Locust, Prometheus, Grafana, Docker, PyTorch

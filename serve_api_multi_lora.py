@@ -2,9 +2,8 @@
 FastAPI wrapper around vLLM AsyncLLMEngine, serving the AWQ base model with
 3 task-specific LoRA adapters (sql, summarize, code) simultaneously.
 Includes a rule-based router that picks the adapter based on keywords in
-the request, and applies each adapter's trained prompt template before
-generation (adapters are sensitive to prompt format - free-form text alone
-does not reliably trigger specialized behavior).
+the request, applies each adapter's trained prompt template before
+generation, and exposes Prometheus metrics for observability.
 """
 
 import time
@@ -12,8 +11,9 @@ import subprocess
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from pydantic import BaseModel
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.async_llm_engine import AsyncLLMEngine
@@ -28,6 +28,11 @@ request_count = 0
 total_tokens_generated = 0
 adapter_request_counts = {"sql": 0, "summarize": 0, "code": 0, "none": 0}
 
+# Prometheus metrics
+REQUEST_COUNT = Counter("llm_requests_total", "Total requests served", ["adapter"])
+REQUEST_LATENCY = Histogram("llm_request_latency_seconds", "Request latency", ["adapter"])
+TOKENS_GENERATED = Counter("llm_tokens_generated_total", "Total tokens generated", ["adapter"])
+
 ADAPTERS = {
     "sql": LoRARequest("sql-adapter", 1, "adapters/sql-adapter"),
     "summarize": LoRARequest("summarize-adapter", 2, "adapters/summarize-adapter"),
@@ -41,8 +46,6 @@ ROUTER_KEYWORDS = {
 }
 
 # Prompt templates matching each adapter's training format.
-# Applied automatically when routing to that adapter, so the adapter
-# actually sees the format it was fine-tuned on.
 ADAPTER_TEMPLATES = {
     "sql": "### Instruction:\nGiven the context, write a SQL query to answer the question.\n\n### Question:\n{prompt}\n\n### SQL:\n",
     "summarize": "### Instruction:\nSummarize the following dialogue.\n\n### Dialogue:\n{prompt}\n\n### Summary:\n",
@@ -120,6 +123,7 @@ async def generate(req: GenerateRequest):
     formatted_prompt = apply_template(task, req.prompt)
 
     adapter_request_counts[task] += 1
+    REQUEST_COUNT.labels(adapter=task).inc()
 
     sampling_params = SamplingParams(temperature=req.temperature, max_tokens=req.max_tokens, repetition_penalty=1.2)
     request_id = str(uuid.uuid4())
@@ -136,6 +140,8 @@ async def generate(req: GenerateRequest):
 
     request_count += 1
     total_tokens_generated += output_tokens
+    REQUEST_LATENCY.labels(adapter=task).observe(end - start)
+    TOKENS_GENERATED.labels(adapter=task).inc(output_tokens)
 
     return GenerateResponse(
         output=output_text,
@@ -155,6 +161,11 @@ def stats():
         "requests_per_adapter": adapter_request_counts,
         "gpu_memory_used_mb": get_gpu_memory_mb(),
     }
+
+
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.get("/health")
